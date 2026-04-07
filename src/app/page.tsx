@@ -511,18 +511,45 @@ export default function Home() {
       const rate = baseRate + longVideoBonus;
       const estimatedScoringMs = Math.max(10000, durationSec * rate * 1000);
 
-      // Submit job
-      const fd = new FormData();
-      fd.append("file", file);
-
+      // Two-step upload: presigned URL → direct PUT to S3 → commit
       let jobId = "";
       try {
-        const submitRes = await fetch("/api/score", { method: "POST", body: fd });
-        if (!submitRes.ok) {
-          const err = await submitRes.json().catch(() => ({}));
-          throw new Error(err.error || `Server error (${submitRes.status})`);
+        // 1. Get presigned upload URL
+        const presignRes = await fetch("/api/score", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            filename: file.name,
+            contentType: file.type || "video/mp4",
+          }),
+        });
+        if (!presignRes.ok) {
+          const err = await presignRes.json().catch(() => ({}));
+          throw new Error(err.error || `Failed to get upload URL (${presignRes.status})`);
         }
-        const submitData = await submitRes.json();
+        const { upload_url, s3_key, s3_bucket } = await presignRes.json();
+
+        // 2. PUT the file directly to S3 (bypasses Vercel 4.5 MB body limit)
+        const putRes = await fetch(upload_url, {
+          method: "PUT",
+          headers: { "Content-Type": file.type || "video/mp4" },
+          body: file,
+        });
+        if (!putRes.ok) {
+          throw new Error(`Upload to S3 failed (${putRes.status})`);
+        }
+
+        // 3. Commit: tell the scoring server to start the job
+        const commitRes = await fetch("/api/score/commit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ s3_bucket, s3_key, filename: file.name }),
+        });
+        if (!commitRes.ok) {
+          const err = await commitRes.json().catch(() => ({}));
+          throw new Error(err.error || `Failed to start scoring (${commitRes.status})`);
+        }
+        const submitData = await commitRes.json();
         jobId = submitData.job_id;
         setQueuePosition(submitData.queue_position || 0);
       } catch (e) {
