@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useMemo, useRef, useCallback } from "react";
+import { useState, useMemo, useRef, useCallback, useEffect } from "react";
 
 /* ------------------------------------------------------------------ */
 /*  Icons                                                             */
@@ -58,12 +58,12 @@ function IconChevron({ open }: { open: boolean }) {
 /* ------------------------------------------------------------------ */
 
 const criteria = [
-  { title: "Image Sharpness", desc: "Local Z-score of Laplacian variance within hand ROI. Rolling ±3 s window for scene-change robustness.", metric: "sharp_z ≥ −1.5", tag: "QUALITY" },
-  { title: "Hand Detection", desc: "Rolling YOLO confidence & detection-presence ratio over ±0.5 s. Absorbs single-frame misses.", metric: "conf ≥ 0.4 · ratio ≥ 0.7", tag: "DETECTION" },
-  { title: "Camera Motion", desc: "Sparse Lucas-Kanade optical flow. Flags excessive panning, shake, or rapid repositioning.", metric: "flow ≤ 100 px/frame", tag: "STABILITY" },
-  { title: "Hand Speed", desc: "Centroid displacement → m/s via 9 cm hand-width reference. Catches jerky manipulation.", metric: "speed ≤ 3.0 m/s", tag: "DYNAMICS" },
-  { title: "Hand Count", desc: "Verifies min/max 2 hands with both left & right present via YOLO cls threshold.", metric: "count = 2 · L + R", tag: "FILTERING" },
-  { title: "Hand Position", desc: "Vertical constraint — bottom 25 % of frame dropped as typically occluded.", metric: "y / H ≤ 0.75", tag: "GEOMETRY" },
+  { title: "Image Sharpness", desc: "Checks whether the footage is clear and in focus around the hands. Blurry or out-of-focus frames make it harder to learn precise hand movements.", metric: "sharp_z ≥ −1.5", tag: "QUALITY" },
+  { title: "Hand Detection", desc: "Checks whether hands are consistently visible and recognizable. Frames where hands are uncertain or more than two hands are detected are flagged.", metric: "conf ≥ 0.4 · ratio ≥ 0.7", tag: "DETECTION" },
+  { title: "Camera Motion", desc: "Checks whether the camera stays steady. Excessive shaking, panning, or sudden repositioning makes footage harder to use for training.", metric: "flow ≤ 100 px/frame", tag: "STABILITY" },
+  { title: "Hand Speed", desc: "Checks whether hand movements are smooth and controlled. Overly fast or jerky motions reduce the training value of the footage.", metric: "speed ≤ 3.0 m/s", tag: "DYNAMICS" },
+  { title: "Face Detection", desc: "Checks every frame for visible faces. If any face is detected, the video scores zero — footage with visible faces cannot be used for training.", metric: "no face detected", tag: "PRIVACY" },
+  { title: "Hand Position", desc: "Checks whether the hands appear within the usable area of the frame. Hands near the edges are often partially cut off or occluded.", metric: "y / H ≤ 0.75", tag: "GEOMETRY" },
 ];
 
 const lbRows = [
@@ -107,9 +107,9 @@ function rankCellBg(val: number | null): string | undefined {
   return undefined;
 }
 
-function RankTd({ val, last, small }: { val: number | null; last?: boolean; small?: boolean }) {
+function RankTd({ val, small }: { val: number | null; last?: boolean; small?: boolean }) {
   const bg = rankCellBg(val);
-  const border = last ? "" : "border-r border-border-faint";
+  const border = "border-r border-border-faint";
   const px = small ? "px-3" : "px-4";
   if (val === null) {
     return (
@@ -424,20 +424,37 @@ export default function Home() {
   const [durationRange, setDurationRange] = useState<[number, number]>([0, 50]);
 
   // Upload states
+  type Scores = { composite: number; sharpness: number; detection: number; face: number; stability: number; speed: number; position: number };
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [processing, setProcessing] = useState(false);
   const [progress, setProgress] = useState(0);
-  const [scores, setScores] = useState<{ composite: number; sharpness: number; detection: number; stability: number; speed: number; position: number } | null>(null);
+  const [queuePosition, setQueuePosition] = useState<number>(0); // 0 = running, >1 = waiting
+  const [scores, setScores] = useState<Scores | null>(null);
+  const [barsAnimated, setBarsAnimated] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const MAX_FILE_SIZE = 100 * 1024 * 1024; // 100 MB
+  // When scores arrive, start bars at 0 then animate to target on next frame
+  useEffect(() => {
+    if (scores) {
+      setBarsAnimated(false);
+      const id = requestAnimationFrame(() => {
+        requestAnimationFrame(() => setBarsAnimated(true));
+      });
+      return () => cancelAnimationFrame(id);
+    } else {
+      setBarsAnimated(false);
+    }
+  }, [scores]);
+
+  const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50 MB
 
   const handleFile = useCallback((file: File) => {
     setUploadError(null);
     setScores(null);
+    setQueuePosition(0);
     if (file.size > MAX_FILE_SIZE) {
-      setUploadError(`File too large (${(file.size / 1024 / 1024).toFixed(1)} MB). Max 100 MB.`);
+      setUploadError(`File too large (${(file.size / 1024 / 1024).toFixed(1)} MB). Max 50 MB.`);
       return;
     }
     if (!file.type.startsWith("video/")) {
@@ -448,29 +465,136 @@ export default function Home() {
     setProcessing(true);
     setProgress(0);
 
-    // Simulate processing with progress
-    let p = 0;
-    const interval = setInterval(() => {
-      p += Math.random() * 8 + 2;
-      if (p >= 100) {
-        p = 100;
-        clearInterval(interval);
-        setProgress(100);
-        setTimeout(() => {
-          setProcessing(false);
-          setScores({
-            composite: 75,
-            sharpness: 82,
-            detection: 91,
-            stability: 64,
-            speed: 73,
-            position: 88,
-          });
-        }, 400);
-      } else {
-        setProgress(Math.round(p));
+    // Probe video duration + resolution locally to estimate scoring time
+    const estimateAndUpload = async () => {
+      let durationSec = 0;
+      let pixelCount = 1920 * 1080; // assume 1080p as worst case
+      let videoWidth = 0;
+      let videoHeight = 0;
+      try {
+        const url = URL.createObjectURL(file);
+        const video = document.createElement("video");
+        video.preload = "metadata";
+        video.src = url;
+        await new Promise<void>((resolve, reject) => {
+          video.onloadedmetadata = () => resolve();
+          video.onerror = () => reject();
+          setTimeout(reject, 3000);
+        });
+        durationSec = video.duration || 0;
+        if (video.videoWidth && video.videoHeight) {
+          videoWidth = video.videoWidth;
+          videoHeight = video.videoHeight;
+          pixelCount = videoWidth * videoHeight;
+        }
+        URL.revokeObjectURL(url);
+      } catch {
+        durationSec = file.size / (1024 * 1024) / 0.5;
       }
-    }, 300);
+
+      // Reject videos above 1080p
+      const MAX_PIXELS = 1920 * 1080;
+      if (videoWidth && videoHeight && pixelCount > MAX_PIXELS) {
+        setProcessing(false);
+        setUploadFile(null);
+        setUploadError(`Resolution too high (${videoWidth}×${videoHeight}). Max supported is 1080p (1920×1080).`);
+        return;
+      }
+
+      // Scoring rate empirically measured on g4dn.xlarge:
+      //   720p (0.92 MP): ~1.6x realtime
+      //   1080p (2.07 MP): ~4.2x realtime
+      // Roughly proportional to pixel count: rate ≈ 1.0 + 1.6 * MP
+      const megapixels = pixelCount / 1_000_000;
+      const baseRate = 1.0 + 1.6 * megapixels;
+      const longVideoBonus = durationSec > 15 ? (durationSec - 15) * 0.04 : 0;
+      const rate = baseRate + longVideoBonus;
+      const estimatedScoringMs = Math.max(10000, durationSec * rate * 1000);
+
+      // Submit job
+      const fd = new FormData();
+      fd.append("file", file);
+
+      let jobId = "";
+      try {
+        const submitRes = await fetch("/api/score", { method: "POST", body: fd });
+        if (!submitRes.ok) {
+          const err = await submitRes.json().catch(() => ({}));
+          throw new Error(err.error || `Server error (${submitRes.status})`);
+        }
+        const submitData = await submitRes.json();
+        jobId = submitData.job_id;
+        setQueuePosition(submitData.queue_position || 0);
+      } catch (e) {
+        setProcessing(false);
+        setUploadError(e instanceof Error ? e.message : "Failed to submit job.");
+        return;
+      }
+
+      // Poll status
+      let scoringStartTime = 0;
+      let scoringInterval: ReturnType<typeof setInterval> | null = null;
+
+      const startScoringRamp = () => {
+        if (scoringInterval) return;
+        scoringStartTime = Date.now();
+        scoringInterval = setInterval(() => {
+          const elapsed = Date.now() - scoringStartTime;
+          const k = 3;
+          const ratio = elapsed / estimatedScoringMs;
+          const p = 99 * (1 - Math.exp(-k * ratio));
+          setProgress(Math.min(99, Math.round(p)));
+        }, 300);
+      };
+
+      const stopScoringRamp = () => {
+        if (scoringInterval) {
+          clearInterval(scoringInterval);
+          scoringInterval = null;
+        }
+      };
+
+      const pollInterval = setInterval(async () => {
+        try {
+          const res = await fetch(`/api/status/${jobId}`, { cache: "no-store" });
+          if (!res.ok) {
+            clearInterval(pollInterval);
+            stopScoringRamp();
+            setProcessing(false);
+            setUploadError(`Status check failed (${res.status})`);
+            return;
+          }
+          const data = await res.json();
+
+          if (data.state === "queued") {
+            setQueuePosition(data.queue_position || 0);
+            stopScoringRamp();
+            setProgress(0);
+          } else if (data.state === "running") {
+            setQueuePosition(0);
+            startScoringRamp();
+          } else if (data.state === "done") {
+            clearInterval(pollInterval);
+            stopScoringRamp();
+            setQueuePosition(0);
+            setProgress(100);
+            setTimeout(() => {
+              setProcessing(false);
+              setScores(data.result as Scores);
+            }, 400);
+          } else if (data.state === "error") {
+            clearInterval(pollInterval);
+            stopScoringRamp();
+            setProcessing(false);
+            setUploadError(data.error || "Scoring failed.");
+          }
+        } catch {
+          // network blip — keep trying
+        }
+      }, 1000);
+    };
+
+    estimateAndUpload();
   }, []);
 
   const toggle = (k: LBKey) => {
@@ -548,10 +672,7 @@ export default function Home() {
                   {c.tag}
                 </span>
                 <h3 className="text-[14px] font-semibold text-text-primary mb-1">{c.title}</h3>
-                <p className="text-[12.5px] text-text-tertiary leading-[1.6] mb-3">{c.desc}</p>
-                <div className="pt-2.5 border-t border-border-faint">
-                  <code className="font-[var(--font-mono)] text-[11px] text-text-secondary">{c.metric}</code>
-                </div>
+                <p className="text-[12.5px] text-text-tertiary leading-[1.6]">{c.desc}</p>
               </div>
             ))}
           </div>
@@ -587,14 +708,29 @@ export default function Home() {
                 {processing ? (
                   <>
                     <div className="text-text-muted animate-pulse-slow"><IconUpload /></div>
-                    <p className="text-sm font-medium text-text-primary">Processing...</p>
-                    <p className="text-[11px] text-text-muted">{uploadFile?.name}</p>
-                    <div className="w-48 mt-2">
-                      <div className="h-1.5 bg-surface-sunken rounded-none overflow-hidden">
-                        <div className="h-full bg-cta-bg rounded-none transition-all duration-300" style={{ width: `${progress}%` }} />
-                      </div>
-                      <p className="text-[11px] text-text-muted text-center mt-1 font-[var(--font-mono)] tabular-nums">{progress}%</p>
-                    </div>
+                    {queuePosition > 0 ? (
+                      <>
+                        <p className="text-sm font-medium text-text-primary">Waiting in queue</p>
+                        <p className="text-[11px] text-text-muted">{uploadFile?.name}</p>
+                        <p className="text-[12px] text-text-tertiary mt-1">
+                          <span className="font-[var(--font-mono)] font-semibold text-text-primary">{queuePosition}</span>
+                          {" "}
+                          {queuePosition === 1 ? "video" : "videos"} ahead of you
+                        </p>
+                        <p className="text-[11px] text-text-placeholder mt-1 italic">Your video will be processed shortly</p>
+                      </>
+                    ) : (
+                      <>
+                        <p className="text-sm font-medium text-text-primary">Uploading...</p>
+                        <p className="text-[11px] text-text-muted">{uploadFile?.name}</p>
+                        <div className="w-48 mt-2">
+                          <div className="h-1.5 bg-surface-sunken rounded-none overflow-hidden">
+                            <div className="h-full bg-cta-bg rounded-none transition-all duration-500 ease-out" style={{ width: `${progress}%` }} />
+                          </div>
+                          <p className="text-[11px] text-text-muted text-center mt-1 font-[var(--font-mono)] tabular-nums">{progress}%</p>
+                        </div>
+                      </>
+                    )}
                   </>
                 ) : uploadFile && scores ? (
                   <>
@@ -612,7 +748,7 @@ export default function Home() {
                   <>
                     <div className={`transition-colors ${drag ? "text-cta-bg" : "text-text-placeholder"}`}><IconUpload /></div>
                     <p className="text-sm text-text-tertiary">Drag & drop a video file</p>
-                    <p className="text-[11px] text-text-placeholder">or click to browse · MP4, AVI, MOV · max 100 MB</p>
+                    <p className="text-[11px] text-text-placeholder">or click to browse · MP4, AVI, MOV · max 50 MB · up to 1080p</p>
                     <button onClick={(e) => { e.stopPropagation(); fileInputRef.current?.click(); }}
                       className="btn-cta mt-2 px-5 py-2 rounded-none bg-cta-bg text-cta-text text-[13px] font-medium border border-cta-bg">
                       Select File
@@ -631,8 +767,13 @@ export default function Home() {
                 <div className="relative">
                   <svg width="100" height="100" viewBox="0 0 100 100" className="-rotate-90">
                     <circle cx="50" cy="50" r="40" fill="none" stroke="var(--border-medium)" strokeWidth="5" />
-                    {scores && (
-                      <circle cx="50" cy="50" r="40" fill="none" stroke="var(--cta-bg)" strokeWidth="5" strokeLinecap="round" className="score-ring" />
+                    {scores && scores.composite > 0 && (
+                      <circle cx="50" cy="50" r="40" fill="none"
+                        stroke="var(--cta-bg)"
+                        strokeWidth="5" strokeLinecap="round"
+                        strokeDasharray="251"
+                        strokeDashoffset={barsAnimated ? 251 * (1 - scores.composite / 100) : 251}
+                        style={{ transition: "stroke-dashoffset 1.5s cubic-bezier(0.2, 0.8, 0.2, 1)" }} />
                     )}
                   </svg>
                   <div className="absolute inset-0 flex flex-col items-center justify-center">
@@ -647,6 +788,9 @@ export default function Home() {
                   <p className="text-[11px] text-text-placeholder mt-0.5">
                     {processing ? "Analyzing..." : scores ? "Analysis complete" : "Upload a video to score"}
                   </p>
+                  {scores && scores.face === 0 && (
+                    <p className="mt-2 text-[13px] font-semibold text-text-primary italic">Human Face Detected!</p>
+                  )}
                 </div>
                 <div className="w-full space-y-2">
                   {[
@@ -660,7 +804,13 @@ export default function Home() {
                       <span className="text-[11px] text-text-muted w-[68px] text-right">{s.l}</span>
                       <div className="flex-1 h-1.5 bg-surface-sunken rounded-none overflow-hidden">
                         {scores && (
-                          <div className="h-full rounded-none bg-cta-bg bar-grow" style={{ width: `${scores[s.k]}%`, animationDelay: "0.5s" }} />
+                          <div
+                            className="h-full rounded-none bg-cta-bg"
+                            style={{
+                              width: barsAnimated ? `${scores[s.k]}%` : "0%",
+                              transition: "width 1.2s cubic-bezier(0.2, 0.8, 0.2, 1)",
+                            }}
+                          />
                         )}
                       </div>
                       <span className={`font-[var(--font-mono)] text-[11px] tabular-nums w-6 text-right ${scores ? "text-text-tertiary" : "text-text-placeholder"}`}>
@@ -721,7 +871,7 @@ export default function Home() {
                 <ParetoChart />
               ) : (<>
               <div className="rounded-none border border-border-medium overflow-hidden shadow-[2px_2px_0px_var(--shadow-color)]">
-                <div className="overflow-x-auto">
+                <div className="overflow-x-auto bg-surface-secondary">
                   <table className="lb-table w-full text-[13px]">
                     <thead>
                       <tr className="border-b border-border-medium" style={{ background: "var(--surface-tertiary)" }}>
@@ -729,7 +879,7 @@ export default function Home() {
                         {lbCols.map((c, ci) => {
                           const isSmall = c.key === "duration" || c.key === "price";
                           return (
-                            <th key={c.key} onClick={() => toggle(c.key)} className={`text-left py-2.5 text-[11px] font-medium text-text-secondary cursor-pointer select-none hover:text-text-primary transition-colors whitespace-nowrap ${isSmall ? "px-3 w-[90px]" : "px-4"} ${ci < lbCols.length - 1 ? "border-r border-border-faint" : ""}`}>
+                            <th key={c.key} onClick={() => toggle(c.key)} className={`text-left py-2.5 text-[11px] font-medium text-text-secondary cursor-pointer select-none hover:text-text-primary transition-colors whitespace-nowrap border-r border-border-faint ${isSmall ? "px-3 w-[90px]" : "px-4"}`}>
                               <span className="tt">
                                 {c.label}<IconSort active={sk === c.key} dir={sd} />
                                 <span className="tt-content">{c.tip}</span>

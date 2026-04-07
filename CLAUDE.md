@@ -52,8 +52,12 @@ Edit the `lbRows` array in `page.tsx`. Each row has `overall`, `sharpness`, `det
 ### Change the color palette
 Edit CSS variables in `:root` block in `globals.css`. The `@theme inline` block maps them to Tailwind tokens.
 
-### Connect real scoring backend
-Replace the `setInterval` simulation in `handleFile()` with a `fetch()` call. The score panel expects `{ composite, sharpness, detection, stability, speed, position }` — all numbers 0-100.
+### Scoring backend (now connected)
+`page.tsx` uploads to `/api/score` (Next.js route at `src/app/api/score/route.ts`), which proxies to the FastAPI server at `SCORE_API_URL` (default `http://localhost:8000`). The FastAPI server runs on an AWS AMI (`nexus-score-v1`, ami-0334a5f85201e650d).
+
+Response shape: `{ composite, sharpness, detection, face, stability, speed, position }` — all integers 0-100. If `face === 0`, a human face was detected and composite is forced to 0.
+
+To run locally: `cd /path/to/filtering/filter_clips_standalone && conda activate filter_clips && uvicorn api_server:app --host 0.0.0.0 --port 8000`
 
 ### Add network dev access
 Add your IP to `allowedDevOrigins` in `next.config.ts` and restart dev server. This is a Next.js 16 requirement.
